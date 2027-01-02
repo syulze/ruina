@@ -754,7 +754,10 @@ class ImportTest {
         ZipOutputStream(out).use { zip ->
             zip.setMethod(ZipOutputStream.STORED)
             fun add(name: String, content: ByteArray) {
-                zip.putNextEntry(ZipEntry(name).apply { size = content.size.toLong(); crc = CRC32().apply { update(content) }.value })
+                val entry = ZipEntry(name).apply { size = content.size.toLong(); crc = CRC32().apply { update(content) }.value }
+                // Otherwise it is the time of now, and the same book made two seconds later would be another one
+                entry.time = 1_000_000_000_000
+                zip.putNextEntry(entry)
                 zip.write(content)
                 zip.closeEntry()
             }

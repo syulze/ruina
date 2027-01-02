@@ -22,6 +22,7 @@ import android.content.ContentResolver
 import android.database.Cursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.system.ErrnoException
@@ -33,6 +34,7 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.lang.ref.SoftReference
 import org.eu.nl.syu.yareader.core.SRLog
 import org.eu.nl.syu.yareader.engine.EngineInput
 
@@ -78,7 +80,7 @@ class DocumentFolder(private val resolver: ContentResolver, private val tree: Ur
     override fun open(path: String): BookHandle {
         val name = path.substringAfterLast('/')
         // Each question to another app takes time, so it isn't asked first whether the file is there
-        idOnStorage(path)?.let { id ->
+        (idOnStorage(path) ?: recentId(path))?.let { id ->
             try {
                 val file = OpenDocument(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, id), name)
                 if (!file.isFolder) return file
@@ -99,6 +101,7 @@ class DocumentFolder(private val resolver: ContentResolver, private val tree: Ur
             if (write(part, source, size)?.canBeRenamed == true) {
                 // The app that has the folder doesn't replace files either, but only we look at capital letters
                 renamed = attempt("rename a copy") { DocumentsContract.renameDocument(resolver, part, freeName(name, namesIn(parent))) }
+                RecentFolders.forget()
             }
             // Without another name it is seen before it is complete, but there is no other way
             nameOf(renamed ?: copyOf(part, parent, name, size))
@@ -179,9 +182,12 @@ class DocumentFolder(private val resolver: ContentResolver, private val tree: Ur
         DocumentsContract.createDocument(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, folderId), type, name)
     } catch (e: Exception) {
         throw IOException("cannot create $name", e)
+    } finally {
+        RecentFolders.forget()
     } ?: throw IOException("cannot create $name")
 
-    private fun remove(file: Uri): Boolean = attempt("delete a file") { DocumentsContract.deleteDocument(resolver, file) } == true
+    private fun remove(file: Uri): Boolean =
+        (attempt("delete a file") { DocumentsContract.deleteDocument(resolver, file) } == true).also { RecentFolders.forget() }
 
     private fun folderFor(path: String): String = locateDirectly(path, isFolder = true)?.let(DocumentsContract::getDocumentId) ?: path.split('/').filter { it.isNotEmpty() }.fold(rootId()) { id, name ->
         val folders = children(id).filter { it.isFolder }
@@ -270,6 +276,28 @@ class DocumentFolder(private val resolver: ContentResolver, private val tree: Ur
         }
     }
 
+    /**
+     * As [locate] for a file, but by what was in the folders a moment ago: an import opens one book after the other, and each
+     * would have to wait until the other app has listed the whole folder again.
+     */
+    private fun recentId(path: String): String? {
+        val names = path.split('/').filter { it.isNotEmpty() }
+        if (names.isEmpty() || ".." in names) return null
+        return try {
+            var id = rootId()
+            // One after the other: what several threads miss is only asked for once
+            synchronized(RecentFolders) {
+                names.forEachIndexed { index, name ->
+                    val content = RecentFolders.find(tree, id) ?: children(id).let { RecentFolders.find(tree, id) } ?: return null
+                    id = (if (index < names.lastIndex) content.folders else content.files)[name] ?: return null
+                }
+            }
+            id
+        } catch (_: NoAccessException) {
+            null // Is found out again, and said, by the look into the folder
+        }
+    }
+
     private fun child(folderId: String, name: String, isFolder: Boolean): String? =
         children(folderId).firstOrNull { it.name == name && it.isFolder == isFolder }?.id
 
@@ -277,10 +305,45 @@ class DocumentFolder(private val resolver: ContentResolver, private val tree: Ur
         // One question for the whole folder: a DocumentFile asks for each property of each file
         resolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, folderId), Row.COLUMNS, null, null, null)?.use {
             ArrayList<Row>(it.count).apply { while (it.moveToNext()) add(Row(it)) }
-        }
+        }?.also { rows -> RecentFolders.remember(tree, folderId, RecentFolder(rows)) }
     } catch (e: Exception) {
         throw NoAccessException(e)
     } ?: throw NoAccessException(null)
+
+    /** The ids of what was in a folder. Of two with the same name it is the first one, as in [child]. */
+    private class RecentFolder(rows: List<Row>) {
+        val readAt = SystemClock.elapsedRealtime()
+        val files = HashMap<String, String>()
+        val folders = HashMap<String, String>()
+
+        init {
+            for (row in rows) (if (row.isFolder) folders else files).let { if (row.name !in it) it[row.name] = row.id }
+        }
+    }
+
+    /** Only for a moment, as others change the folders too. Not in a [DocumentFolder], because there is a new one for each question. */
+    private object RecentFolders {
+        private const val MAX_AGE = 20_000L
+        private const val MAX_FOLDERS = 500
+
+        private var content = SoftReference<HashMap<Pair<Uri, String>, RecentFolder>>(null)
+
+        @Synchronized
+        fun find(tree: Uri, folderId: String): RecentFolder? =
+            content.get()?.get(tree to folderId)?.takeIf { SystemClock.elapsedRealtime() - it.readAt < MAX_AGE }
+
+        @Synchronized
+        fun remember(tree: Uri, folderId: String, folder: RecentFolder) {
+            // On device storage the ids are known without it
+            if (tree.authority == EXTERNAL_STORAGE) return
+            val folders = content.get() ?: HashMap<Pair<Uri, String>, RecentFolder>().also { content = SoftReference(it) }
+            if (folders.size >= MAX_FOLDERS) folders.clear()
+            folders[tree to folderId] = folder
+        }
+
+        @Synchronized
+        fun forget() = content.clear()
+    }
 
     private companion object {
         val log = SRLog.create("documentfolder")

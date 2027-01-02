@@ -48,8 +48,10 @@ import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -80,6 +82,10 @@ class LibraryProcessingService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     internal val progress = ImportProgress()
 
+    /** What is going on in the background, see [BookCompletion]. */
+    @Volatile
+    private var completion: Job? = null
+
     private val cancelReceiver: BroadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             log.debug("received action: ${intent.action}")
@@ -101,6 +107,8 @@ class LibraryProcessingService : Service() {
                 .build()
         )
         ContextCompat.registerReceiver(this, cancelReceiver, IntentFilter(LIB_ACTION_CANCEL), ContextCompat.RECEIVER_EXPORTED)
+        // The app may have been closed before they were
+        completeBooks()
     }
 
     // If the system kills the service, it is made again, but it doesn't get the last intent once more
@@ -199,6 +207,8 @@ class LibraryProcessingService : Service() {
         progress.onNewBooks = { mLibraryChanges.tryEmit(1) }
         scope.launch {
             if (!isQuiet) show(NOTIFICATION_PROGRESS_ID) { buildProgressNotification(subject, kind, -1, -1) }
+            // It goes on afterwards
+            completion?.cancelAndJoin()
             val running = Running()
             // An import can be requested before the main screen has started the engine
             val engine = ReaderEngineObjectsAccessor.leaseEngineObjects()
@@ -222,8 +232,12 @@ class LibraryProcessingService : Service() {
             progress.end()
             val next = nextFolder
             nextFolder = null
-            if (next != null) syncFolder(next.first, next.second)
+            if (next != null) syncFolder(next.first, next.second) else completeBooks()
         }
+    }
+
+    private fun completeBooks() {
+        completion = scope.launch { notifyLibraryChanged(BookCompletion(bookStorage, database).completeAll()) }
     }
 
     private fun job(engine: ReaderEngine?, storage: BookStorage = bookStorage) = ImportJob(

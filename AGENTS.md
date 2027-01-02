@@ -302,7 +302,7 @@ All texts are in `ui/src/commonMain/composeResources/values` and `values-ru`, no
 `DBWrapper` (all queries), `LibrarySchema` and `LibraryDatabase` (its queue) are in `:core`. They use `SqlDatabase`: `AndroidDatabase` over the SQLite of the device, `DesktopDatabase` over a bundled one.
 
 - **Only SQL that SQLite 3.8 can read**: no `STRICT`, generated columns or indexes on expressions. Android 6 deletes a database that it can't read.
-- On Linux the database has a log (WAL), which is moved into the file a moment after saving. `withoutWaiting` is for what the next import would find again: it doesn't wait for the disk.
+- On Linux the database has a log (WAL), which is moved into the file a moment after saving. `withoutWaiting` is for what the next import would find again: it doesn't wait for the disk. What an import does for every book or at its start belongs there too: a busy disk can take seconds for a single wait.
 - Values are arguments, never a part of the SQL. Searches use `SqlDatabase.contains`.
 - No row may be above 2 MB, Android can't read it again. `CoverSize` keeps covers small.
 - An upgrade adds only what is missing, and lets errors out. Never catch them in `LibrarySchema`.
@@ -318,7 +318,10 @@ All texts are in `ui/src/commonMain/composeResources/values` and `values-ru`, no
 - Files that are no books are remembered in `refused_file`, and only read again when they have changed.
 - `readDetails` of the engine reads simple EPUBs without opening them, on many threads; only books that it gives back as null go through the one thread of the engine. Saving runs beside reading, in groups (`ImportJob.Saving`). A thousand books take less than half a second on Linux: measure after changing anything here
 - Fingerprints of whole files come from `ReaderEngines.newSha256()`. Java's own is ten times slower on Linux, where only its quick compiler is used (`-XX:TieredStopAtLevel=1`)
-- Covers are made small once, by the import (`awaitLimitedCover`). `saveNewBooks` expects them like that.
+- Covers are made small once, by the import (`awaitLimitedCover`). `saveNewBooks` expects them like that. JPEGs are made smaller by the engine (`shrinkCover`), which needs no memory for the whole picture.
+- Big books (`BookCompletion.MIN_SIZE`) are read briefly: they are in the library without cover and fingerprint, and `BookCompletion` adds both in the background. So a fingerprint can be missing (`KnownFile.hasFingerprint`). Files of the same size are never read briefly, otherwise a copy would be a second book.
+- Never ask the database once per book: what is known is loaded once per import. Each question would wait behind those of the window.
+- On Android a `DocumentFolder` opens books by the ids of a listing that is a few seconds old (`RecentFolders`). Without it, other apps list their whole folder again for each book. Only device storage can do without, and is fastest where the app may use paths (`PlainFolder`).
 
 ## Backup
 

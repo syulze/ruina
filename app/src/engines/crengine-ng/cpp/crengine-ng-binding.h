@@ -131,11 +131,19 @@ Java_org_eu_nl_syu_yareader_engine_CREngineNGBinding_getArchiveItems_1native(
 /*
  * Class:     org.eu.nl.syu.yareader.engine_CREngineNGBinding
  * Method:    readDetails_native
- * Signature: (Ljava/lang/String;IZ[Ljava/lang/String;[J)[B
+ * Signature: (Ljava/lang/String;IZZ[Ljava/lang/String;[J)[B
  */
 JNIEXPORT jbyteArray JNICALL
 Java_org_eu_nl_syu_yareader_engine_CREngineNGBinding_readDetails_1native(
-    JNIEnv *, jclass, jstring, jint, jboolean, jobjectArray, jlongArray);
+    JNIEnv *, jclass, jstring, jint, jboolean, jboolean, jobjectArray, jlongArray);
+
+/*
+ * Class:     org.eu.nl.syu.yareader.engine_CREngineNGBinding
+ * Method:    shrinkJpeg_native
+ * Signature: ([BII)[B
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_org_eu_nl_syu_yareader_engine_CREngineNGBinding_shrinkJpeg_1native(JNIEnv *, jclass, jbyteArray, jint, jint);
 
 /*
  * Class:     org.eu.nl.syu.yareader.engine_CREngineNGBinding

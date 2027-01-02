@@ -35,8 +35,10 @@ object CREngineNGProvider : ReaderEngineProvider {
 
     override fun createDocument(): EngineDocument = LVDocViewWrapper()
 
-    override fun readDetails(input: EngineInput, name: String, info: BookInfo): BookDetails? =
-        if (name.endsWith(".epub", ignoreCase = true)) CREngineNGBinding.readDetails(input, info) else null
+    override fun readDetails(input: EngineInput, name: String, info: BookInfo, isBrief: Boolean): BookDetails? =
+        if (name.endsWith(".epub", ignoreCase = true)) CREngineNGBinding.readDetails(input, info, isBrief) else null
+
+    override fun shrinkCover(data: ByteArray, side: Int, quality: Int): ByteArray? = CREngineNGBinding.shrinkJpeg(data, side, quality)
 
     override fun createSha256(): MessageDigest = EngineSha256.create() ?: super.createSha256()
 

@@ -40,9 +40,17 @@ struct EpubDetails {
   std::string hash;
 };
 
+/// Which covers are made smaller, see shrinkJpeg(). None is if maxSize is 0
+struct CoverLimit {
+  size_t maxSize = 0;
+  int side = 0;
+  int quality = 0;
+};
+
 /// @param descriptor of the file; neither closed nor moved
 /// @param withHash not for very big files, and only if the processor is fast at it
+/// @param withCover otherwise the cover is not even looked for
 /// @return false if the engine has to read the book
-bool readEpubDetails(int descriptor, bool withHash, EpubDetails &details);
+bool readEpubDetails(int descriptor, bool withHash, bool withCover, const CoverLimit &limit, EpubDetails &details);
 
 #endif // EPUBDETAILS_H

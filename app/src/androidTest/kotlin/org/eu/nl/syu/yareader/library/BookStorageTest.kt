@@ -33,6 +33,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -131,6 +132,29 @@ class BookStorageTest {
         }
         documents.forbid()
         assertNull(DocumentFolder(context.contentResolver, documents.tree).list("files"))
+    }
+
+    @Test
+    fun whatHasChangedSinceTheFolderWasRead() {
+        write("files/novels/one.epub", BYTES)
+        write("files/two.epub", BYTES)
+        onBothFolderAccesses { folder ->
+            assertEquals(String(BYTES), read(folder, "files/novels/one.epub"))
+            assertEquals(listOf("novels", "two.epub"), names(folder, "files"))
+        }
+        // By another app
+        write("files/later.epub", "later".toByteArray())
+        onBothFolderAccesses { folder ->
+            assertEquals("later", read(folder, "files/later.epub"))
+            // By the app itself
+            assertTrue(folder.delete("files/later.epub"))
+            assertThrows(IOException::class.java) { folder.open("files/later.epub") }
+            assertEquals("two.epub", folder.move("files/two.epub", "files/novels", "two.epub"))
+            assertThrows(IOException::class.java) { folder.open("files/two.epub") }
+            assertEquals(String(BYTES), read(folder, "files/novels/two.epub"))
+            assertEquals("two.epub", folder.create("files", "two.epub", "new".byteInputStream(), 3))
+            assertEquals("new", read(folder, "files/two.epub"))
+        }
     }
 
     @Test

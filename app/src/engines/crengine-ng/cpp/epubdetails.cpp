@@ -17,6 +17,7 @@
  */
 
 #include "epubdetails.h"
+#include "smallcover.h"
 
 #include <cerrno>
 #include <cstdlib>
@@ -829,7 +830,7 @@ bool hashOf(int descriptor, int64_t size, std::string &digits) {
 
 } // namespace
 
-bool readEpubDetails(int descriptor, bool withHash, EpubDetails &details) {
+bool readEpubDetails(int descriptor, bool withHash, bool withCover, const CoverLimit &limit, EpubDetails &details) {
   struct stat64 info;
   if (fstat64(descriptor, &info) != 0 || !S_ISREG(info.st_mode))
     return false;
@@ -895,5 +896,13 @@ bool readEpubDetails(int descriptor, bool withHash, EpubDetails &details) {
     return false;
   const size_t slash = path.rfind('/');
   const std::string folder = slash == std::string::npos ? std::string() : path.substr(0, slash + 1);
-  return readCover(zip, opf, opf.children(manifest, "item"), folder, coverId, isEpub3, details.cover) && (!withHash || hashOf(descriptor, info.st_size, details.hash));
+  if (withCover && !readCover(zip, opf, opf.children(manifest, "item"), folder, coverId, isEpub3, details.cover))
+    return false;
+  if (limit.maxSize > 0 && details.cover.size() > limit.maxSize) {
+    // Here and not in Java, which would keep the memory of a thousand big covers
+    Bytes small;
+    if (shrinkJpeg(details.cover.data(), details.cover.size(), limit.side, limit.quality, small) && small.size() < details.cover.size())
+      details.cover.swap(small);
+  }
+  return !withHash || hashOf(descriptor, info.st_size, details.hash);
 }

@@ -90,6 +90,9 @@ class ImportJob(
     private val newFiles = HashSet<BookAddress>()
     private val refused = HashMap<String, Long>()
 
+    /** Big files that the library can't have yet. [BookCompletion] reads the rest of them. */
+    private val briefFiles = HashSet<BookAddress>()
+
     /** What is still prepared is not wanted any more. */
     @Volatile
     private var isAbandoned = false
@@ -100,7 +103,7 @@ class ImportJob(
         extensions.awaitLoaded()
         val kinds = extensions.fulfillableKinds()
         fun kindOf(item: ImportItem) = item.name.substringAfterLast('.', "").lowercase()
-        forEach(items, { if (kindOf(it) in kinds) null else importer.prepare(it, Way.COPY, { isAbandoned }) }) { item, book ->
+        forEach(items, { if (kindOf(it) in kinds) null else importer.prepare(it, Way.COPY) { isAbandoned } }) { item, book ->
             if (book == null) copyBookOfTicket(item, kindOf(item)) else importer.read(book)
         }
     }
@@ -165,12 +168,13 @@ class ImportJob(
             val new = items.filter { it.address !in known && !isToBeSkipped(it) && !isBeingWritten(files.getValue(it.address)) }
             new.mapTo(newFiles) { it.address }
             listNewFiles(new, files, knownFiles)
+            completeTwins(new, knownFiles)
         }
         fun prepare(item: ImportItem): PreparedBook {
             return when {
                 isToBeSkipped(item) -> importer.refused(item, ItemStatus.SkippedCopy)
                 isBeingWritten(files.getValue(item.address)) -> importer.refused(item, ItemStatus.Unprocessed)
-                else -> importer.prepare(item, Way.LINK)
+                else -> importer.prepare(item, Way.LINK, item.address in briefFiles)
             }
         }
         val isStopped = !forEach(items, ::prepare) { item, book ->
@@ -192,9 +196,14 @@ class ImportJob(
      */
     private suspend fun listNewFiles(new: List<ImportItem>, files: Map<BookAddress, FolderEntry>, known: List<KnownFile>) {
         if (new.isEmpty()) return
+        val newSizes = new.groupingBy { it.size }.eachCount()
         val refusedBefore = library.awaitLoadRefusedFiles()
         val listedBefore = known.filter { it.isOnlyListed }.mapTo(HashSet()) { it.path }
         val sizes = known.filter { !it.isOnlyListed }.mapTo(HashSet()) { it.size }
+        new.filter { item ->
+            val size = item.size ?: 0L
+            size >= BookCompletion.MIN_SIZE && size !in sizes && newSizes[size] == 1 && refusedBefore[item.address.toText()] != size
+        }.mapTo(briefFiles) { it.address }
         val listed = new.filter { item ->
             val size = item.size ?: 0L
             size > 0 && sizes.add(size) && refusedBefore[item.address.toText()] != size && item.address.toText() !in listedBefore && importer.looksLikeBook(item.name)
@@ -209,6 +218,14 @@ class ImportJob(
         })
         log.info("$count new files are listed")
         if (count > 0) tellChanged()
+    }
+
+    /** Whether a new file is a copy of a known one, or that one in another place, shows only its fingerprint. */
+    private suspend fun completeTwins(new: List<ImportItem>, known: List<KnownFile>) {
+        val completion = BookCompletion(storage, library)
+        val sizes = new.mapTo(HashSet()) { it.size }
+        val twins = known.filter { it.size in sizes && completion.isIncomplete(it) }
+        if (twins.isNotEmpty()) completion.complete(twins, threads)
     }
 
     private fun tellChanged() {

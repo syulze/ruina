@@ -103,6 +103,7 @@ set(SRC_LIST
         crjnienv.cpp
         bookinput.cpp
         epubdetails.cpp
+        smallcover.cpp
         lvtocitem-binding.cpp
         jnigraphicslib.cpp
         lvcolordrawbufex.cpp

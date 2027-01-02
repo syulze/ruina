@@ -34,6 +34,7 @@ import kotlinx.coroutines.withContext
 import org.eu.nl.syu.genrescollection.GenresCollection
 import org.eu.nl.syu.yareader.core.BackgroundThread
 import org.eu.nl.syu.yareader.core.SRLog
+import org.eu.nl.syu.yareader.db.KnownFile
 import org.eu.nl.syu.yareader.db.LibraryAccess
 import org.eu.nl.syu.yareader.db.awaitCurrentBook
 import org.eu.nl.syu.yareader.db.awaitFindBooksByFingerprint
@@ -105,8 +106,11 @@ class BookImporter(
     /** Big covers are made smaller while the engine reads the next books. */
     private val covers = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    /** The contents that the library has. Asking for them book by book takes longer than reading a book. */
-    private var knownFingerprints: MutableSet<String>? = null
+    /**
+     * The contents that the library has, and the files of them. Asking for them book by book takes longer than reading a book:
+     * each question waits until the window has got its books.
+     */
+    private var knownFingerprints: HashMap<String, List<KnownFile>>? = null
 
     private var document: EngineDocument? = null
 
@@ -145,15 +149,16 @@ class BookImporter(
      * Does what needs no other book, no engine and no library, so many files can be prepared at once, on any threads.
      * What it returns has to be given to [read] or [discard].
      *
+     * @param isBrief [BookCompletion] does the rest. Only for a file that stays where it is, and whose contents the library can't have
      * @param isStopped nobody wants the book any more. It may be a big one
      */
-    fun prepare(item: ImportItem, way: Way, isStopped: () -> Boolean = { false }): PreparedBook {
+    fun prepare(item: ImportItem, way: Way, isBrief: Boolean = false, isStopped: () -> Boolean = { false }): PreparedBook {
         SyncFolderRules.whyNotBook(item.name)?.let { return refused(item, it) }
         if (DocumentFormat.byExtension(item.name) == DocumentFormat.PDF && !isPdfSupported) return refused(item, ItemStatus.PdfNotSupported)
         var book: PreparedBook? = null
         val failure = attempt(item) {
             when (val opened = storage.open(item.address)) {
-                is OpenResult.Opened -> null.also { book = if (way == Way.COPY) prepareCopy(item, opened.book, isStopped) else prepareLink(item, opened.book) }
+                is OpenResult.Opened -> null.also { book = if (way == Way.COPY) prepareCopy(item, opened.book, isStopped) else prepareLink(item, opened.book, isBrief) }
                 is OpenResult.Failed -> throw opened.cause
                 else -> ImportResult(ItemStatus.ReadFailed)
             }
@@ -178,13 +183,15 @@ class BookImporter(
         }
     }
 
-    private fun prepareLink(item: ImportItem, file: BookHandle): PreparedBook {
+    private fun prepareLink(item: ImportItem, file: BookHandle, isBrief: Boolean): PreparedBook {
         var isGood = false
         try {
             // Of an archive the engine wants the one of the book in it
             val isArchive = item.address.entryInArchive != null || item.name.endsWith(".zip", ignoreCase = true)
             val hasFingerprint = !isArchive && file.forEngine() !is EngineInput.InMemory
-            val loaded = if (hasFingerprint) readDetails(item, file, null) else null
+            // Without a title it would be taken for a file that nobody has read yet
+            val brief = if (hasFingerprint && isBrief) readDetails(item, file, null, isBrief = true)?.takeIf { !it.info.title.isNullOrBlank() } else null
+            val loaded = brief ?: if (hasFingerprint) readDetails(item, file, null) else null
             return if (loaded != null) PreparedBook(item, null, file, null, loaded.info.fileInfo.fingerprint, BookEncryption.None, loaded).also { isGood = true }
             else prepared(item, file, null, if (hasFingerprint) file.stream().use(::fingerprintOf) else null).also { isGood = true }
         } finally {
@@ -199,9 +206,9 @@ class BookImporter(
         return PreparedBook(item, null, file, copy, fingerprint, encryption, loaded)
     }
 
-    private fun readDetails(item: ImportItem, file: BookHandle, fingerprint: String?): LoadedBook? {
+    private fun readDetails(item: ImportItem, file: BookHandle, fingerprint: String?, isBrief: Boolean = false): LoadedBook? {
         val info = BookInfo(item.address.toText())
-        val details = ReaderEngines.active.readDetails(file.forEngine().withFingerprint(fingerprint), file.name, info) ?: return null
+        val details = ReaderEngines.active.readDetails(file.forEngine().withFingerprint(fingerprint), file.name, info, isBrief) ?: return null
         info.fileInfo.setLoaded(item.address, file.name, details.file)
         return LoadedBook(info, details.cover)
     }
@@ -302,6 +309,12 @@ class BookImporter(
         is EngineInput.InMemory -> this
     }
 
+    /** As much of it as is needed to find its file. */
+    private fun bookOf(file: KnownFile) = BookInfo(file.path).apply {
+        id = file.bookId
+        isFileMissing = file.isMissing
+    }
+
     /** The books of the library with the same contents. The file and the book in it are mostly the same, so it is only asked once. */
     private inner class Twins {
         private var fingerprint: String? = null
@@ -310,8 +323,8 @@ class BookImporter(
         suspend fun of(fingerprint: String?): List<BookInfo> {
             if (fingerprint.isNullOrEmpty()) return emptyList()
             if (fingerprint != this.fingerprint) {
-                val known = knownFingerprints ?: library.awaitLoadFingerprints()?.toMutableSet()?.also { knownFingerprints = it }
-                books = if (known == null || fingerprint in known) library.awaitFindBooksByFingerprint(fingerprint) else emptyList()
+                val known = knownFingerprints ?: library.awaitLoadFingerprints()?.let { HashMap(it) }?.also { knownFingerprints = it }
+                books = if (known == null) library.awaitFindBooksByFingerprint(fingerprint) else known[fingerprint].orEmpty().map(::bookOf)
             }
             this.fingerprint = fingerprint
             return books
@@ -366,14 +379,12 @@ class BookImporter(
                 val (book, info) = entry
                 if (isSaved[index]) saved[book] = info else if (book.copy != null) info.fileInfo.address?.let(storage::undoAdd)
             }
+            followLastBook(saved)
             books.map { book ->
                 val info = saved[book]
-                if (info != null) {
-                    if (book.isDecrypted) decryption.recordSource(book.item.address.toText(), info.fileInfo.pathNameWA.orEmpty())
-                    if (book.before.isNotEmpty()) followLastBook(book.before, info)
-                }
+                if (info != null && book.isDecrypted) decryption.recordSource(book.item.address.toText(), info.fileInfo.pathNameWA.orEmpty())
                 book.info.fileInfo.fingerprint?.let {
-                    if (info != null) knownFingerprints?.add(it)
+                    if (info != null) knownFingerprints?.set(it, listOf(fileOf(info)))
                     unsaved.remove(it)
                 }
                 val status = if (info == null) ItemStatus.SaveFailed else if (book.isKnown || book.before.isNotEmpty()) ItemStatus.Updated else ItemStatus.Ok
@@ -388,11 +399,15 @@ class BookImporter(
         waitingBytes = 0
     }
 
+    private fun fileOf(info: BookInfo) =
+        KnownFile(info.id ?: 0, info.fileInfo.pathNameWA.orEmpty(), info.fileInfo.size, isOnlyListed = false, isMissing = false, hasFingerprint = true)
+
     /** The book that is read now is remembered by its path. */
-    private suspend fun followLastBook(before: List<BookInfo>, moved: BookInfo) {
-        val lastPath = library.awaitCurrentBook()
-        val newPath = moved.fileInfo.pathNameWA ?: return
-        if (lastPath.isNotEmpty() && before.any { it.fileInfo.pathNameWA == lastPath }) library.awaitSetCurrentBook(newPath)
+    private suspend fun followLastBook(saved: Map<ReadBook, BookInfo>) {
+        val moved = saved.filterKeys { it.before.isNotEmpty() }.ifEmpty { return }
+        val lastPath = library.awaitCurrentBook().ifEmpty { return }
+        val book = moved.entries.find { (book, _) -> book.before.any { it.fileInfo.pathNameWA == lastPath } } ?: return
+        book.value.fileInfo.pathNameWA?.let { library.awaitSetCurrentBook(it) }
     }
 
     /** What still waits is forgotten. */

@@ -26,5 +26,11 @@ import org.eu.nl.syu.yareader.models.BookInfo
  * @property path its address in the database
  * @property isOnlyListed see [BookInfo.isOnlyListed]
  * @property isMissing see [BookInfo.isFileMissing]
+ * @property hasFingerprint the import of a big book leaves it out at first, see [org.eu.nl.syu.yareader.library.BookCompletion]
  */
-class KnownFile(val bookId: Long, val path: String, val size: Long, val isOnlyListed: Boolean, val isMissing: Boolean)
+class KnownFile(
+    val bookId: Long, val path: String, val size: Long, val isOnlyListed: Boolean, val isMissing: Boolean, val hasFingerprint: Boolean
+)
+
+/** What a book gets after its import. [path] is the one of the file that was read: it may be another one by now. */
+class CompletedBook(val bookId: Long, val path: String, val fingerprint: String, val cover: ByteArray?)

@@ -27,9 +27,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -41,6 +43,7 @@ import org.eu.nl.syu.yareader.core.SRLog
 import org.eu.nl.syu.yareader.desktop.DesktopProgram
 import org.eu.nl.syu.yareader.desktop.platform.LibraryFolderWatcher
 import org.eu.nl.syu.yareader.desktop.platform.WatchedFiles
+import org.eu.nl.syu.yareader.library.BookCompletion
 import org.eu.nl.syu.yareader.library.FontImport
 import org.eu.nl.syu.yareader.library.ImportError
 import org.eu.nl.syu.yareader.library.ImportItem
@@ -71,6 +74,10 @@ class LibraryImports(private val program: DesktopProgram, private val memory: Ke
 
     @Volatile
     private var watcher: LibraryFolderWatcher? = null
+
+    /** What is going on in the background, see [BookCompletion]. */
+    @Volatile
+    private var completion: Job? = null
 
     private data class Watched(val folder: File?, val isAutomatic: Boolean)
 
@@ -135,6 +142,8 @@ class LibraryImports(private val program: DesktopProgram, private val memory: Ke
                 watch()
                 return@async false
             }
+            // It goes on afterwards
+            completion?.cancelAndJoin()
             progress.onNewBooks = { program.services.libraryImports.tryEmit(Unit) }
             val running = Running(program.importJob(progress))
             val start = TimeSource.Monotonic.markNow()
@@ -157,7 +166,16 @@ class LibraryImports(private val program: DesktopProgram, private val memory: Ke
                 }
             }
             progress.end()
+            completeBooks()
             result.lastError == ImportError.None
+        }
+    }
+
+    private fun completeBooks() {
+        completion = scope.launch {
+            if (BookCompletion(program.storage, program.library).completeAll() == 0) return@launch
+            program.services.libraryImports.emit(Unit)
+            program.sync.request()
         }
     }
 
@@ -171,6 +189,8 @@ class LibraryImports(private val program: DesktopProgram, private val memory: Ke
 
     private suspend fun watch(folder: File, isAutomatic: Boolean) {
         program.storage.run { trash?.clean(this) }
+        // The program may have been closed before they were
+        if (!progress.isBusy && completion?.isActive != true) completeBooks()
         val changes = MutableSharedFlow<Unit>(replay = 1)
         val watcher = try {
             LibraryFolderWatcher.start(folder, BookFolders) {

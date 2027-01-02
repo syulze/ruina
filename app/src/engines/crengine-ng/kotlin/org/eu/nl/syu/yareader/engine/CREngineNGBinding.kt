@@ -36,6 +36,7 @@ import org.eu.nl.syu.yareader.core.Utils
 import org.eu.nl.syu.yareader.core.ProgramLogging
 import org.eu.nl.syu.yareader.dictionary.HyphenationDict
 import org.eu.nl.syu.yareader.dictionary.LanguagesRegistry
+import org.eu.nl.syu.yareader.image.CoverSize
 import org.eu.nl.syu.yareader.models.BookInfo
 import org.eu.nl.syu.yareader.models.DocumentFormat
 
@@ -332,13 +333,14 @@ class CREngineNGBinding : ReaderEngine {
         }
 
         /** See [ReaderEngineProvider.readDetails]. Not synchronized: the native code for it shares nothing. */
-        internal fun readDetails(input: EngineInput, info: BookInfo): BookDetails? {
+        internal fun readDetails(input: EngineInput, info: BookInfo, isBrief: Boolean): BookDetails? {
             val texts = arrayOfNulls<String>(7)
-            val isHashWanted = input.fingerprint == null
-            val numbers = LongArray(2)
+            val isHashWanted = input.fingerprint == null && !isBrief
+            // The first two are for the results: the number in the series, and the size of the file
+            val numbers = longArrayOf(0, 0, CoverSize.MAX_UNCHANGED_SIZE.toLong(), CoverSize.MIN_DIMENSION.toLong(), CoverSize.JPEG_QUALITY.toLong())
             val cover = when (input) {
-                is EngineInput.OnDisk -> readDetails_native(input.file.path, -1, isHashWanted, texts, numbers)
-                is EngineInput.Opened -> readDetails_native(null, input.descriptor, isHashWanted, texts, numbers)
+                is EngineInput.OnDisk -> readDetails_native(input.file.path, -1, isHashWanted, !isBrief, texts, numbers)
+                is EngineInput.Opened -> readDetails_native(null, input.descriptor, isHashWanted, !isBrief, texts, numbers)
                 is EngineInput.InMemory -> null
             } ?: return null
             val (title, authors, series, language, keywords) = texts
@@ -350,9 +352,9 @@ class CREngineNGBinding : ReaderEngine {
             info.keywords = namesIn(keywords)
             info.description = texts[5]
             info.format = DocumentFormat.EPUB
-            info.fileInfo.fingerprint = input.fingerprint ?: "sha256:${texts[6]}"
+            info.fileInfo.fingerprint = input.fingerprint ?: if (isHashWanted) "sha256:${texts[6]}" else null
             info.reApplyExtraData()
-            return BookDetails(LoadedFile().apply { size = numbers[1] }, cover)
+            return BookDetails(LoadedFile().apply { size = numbers[1] }, cover.takeUnless { isBrief })
         }
 
         // For EngineSha256. The state of a hash is in the array
@@ -443,11 +445,19 @@ class CREngineNGBinding : ReaderEngine {
 
         /**
          * @param texts gets title, authors, series, language, keywords, description, and the hash of the file if it [isHashWanted]
-         * @param numbers gets the number in the series and the size of the file
+         * @param numbers gets the number in the series and the size of the file. Says from which size on covers are made smaller, and their new side and quality
          * @return the cover; null if the engine has to read the book
          */
         @JvmStatic
-        private external fun readDetails_native(path: String?, descriptor: Int, isHashWanted: Boolean, texts: Array<String?>, numbers: LongArray): ByteArray?
+        private external fun readDetails_native(
+            path: String?, descriptor: Int, isHashWanted: Boolean, isCoverWanted: Boolean, texts: Array<String?>, numbers: LongArray
+        ): ByteArray?
+
+        /** See [ReaderEngineProvider.shrinkCover]. On any thread. */
+        internal fun shrinkJpeg(data: ByteArray, side: Int, quality: Int): ByteArray? = shrinkJpeg_native(data, side, quality)
+
+        @JvmStatic
+        private external fun shrinkJpeg_native(data: ByteArray, side: Int, quality: Int): ByteArray?
 
         @JvmStatic
         private external fun startHash_native(): ByteArray?

@@ -20,9 +20,12 @@ package org.eu.nl.syu.yareader.library
 
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.MessageDigest
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import kotlin.random.Random
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.eu.nl.syu.yareader.core.TaskQueues
@@ -738,5 +741,108 @@ class ImportTest {
         } finally {
             fonts.deleteRecursively()
         }
+    }
+
+    /** So big that its import reads only what it needs. */
+    private fun bigBook(): ByteArray {
+        val container = """<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>
+            <rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"""
+        val details = """<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title>Big</dc:title><dc:creator>Nora Example</dc:creator><dc:language>en</dc:language></metadata>
+            <manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"""
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zip ->
+            zip.setMethod(ZipOutputStream.STORED)
+            fun add(name: String, content: ByteArray) {
+                zip.putNextEntry(ZipEntry(name).apply { size = content.size.toLong(); crc = CRC32().apply { update(content) }.value })
+                zip.write(content)
+                zip.closeEntry()
+            }
+            add("mimetype", "application/epub+zip".toByteArray())
+            add("META-INF/container.xml", container.toByteArray())
+            add("book.opf", details.toByteArray())
+            add("c.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Text</p></body></html>".toByteArray())
+            add("picture.jpg", Random(1).nextBytes(BookCompletion.MIN_SIZE.toInt()))
+        }
+        return out.toByteArray()
+    }
+
+    private fun complete() = await { BookCompletion(place.storage, database).completeAll() }
+
+    private fun sha256(data: ByteArray) = "sha256:" + MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
+
+    @Test
+    fun aBigBookIsThereBeforeAllOfItWasRead() {
+        val content = bigBook()
+        folder.write("files/big.epub", content)
+        import()
+        assertEquals(mapOf("stream:/files/big.epub" to ItemStatus.Ok), results.toMap())
+        val loaded = book()
+        assertFalse(loaded.title.isNullOrBlank() || loaded.isOnlyListed)
+        assertNull(loaded.fileInfo.fingerprint)
+        assertEquals(content.size.toLong(), loaded.fileInfo.size)
+        readAndEdit()
+
+        assertEquals(1, complete())
+        assertEquals(sha256(content), book().fileInfo.fingerprint)
+        assertStillReadAndEdited("stream:/files/big.epub")
+        assertEquals("only once", 0, complete())
+        // Somebody has it open since before
+        assertTrue(await { database.awaitSaveBookInfo(loaded) })
+        assertEquals(sha256(content), book().fileInfo.fingerprint)
+        import()
+        assertEquals(mapOf("stream:/files/big.epub" to ItemStatus.SkippedCopy), results.toMap())
+    }
+
+    @Test
+    fun aCopyOfABigBookIsNoSecondBook() {
+        folder.write("files/big.epub", bigBook())
+        import()
+        folder.write("files/copy.epub", bigBook())
+        import()
+        assertEquals(mapOf("stream:/files/big.epub" to ItemStatus.SkippedCopy, "stream:/files/copy.epub" to ItemStatus.SkippedCopy), results.toMap())
+        assertEquals(listOf("stream:/files/big.epub"), paths())
+    }
+
+    @Test
+    fun twoCopiesOfABigBookAreOneBook() {
+        folder.write("files/big.epub", bigBook())
+        folder.write("files/copy.epub", bigBook())
+        import()
+        assertEquals(setOf(ItemStatus.Ok, ItemStatus.SkippedCopy), results.values.toSet())
+        assertEquals(1, paths().size)
+    }
+
+    @Test
+    fun aBigBookThatWasMovedIsTheSameBook() {
+        folder.write("files/big.epub", bigBook())
+        import()
+        readAndEdit()
+        complete()
+        folder.delete("files/big.epub")
+        folder.write("files/read/big.epub", bigBook())
+        import()
+        assertEquals(mapOf("stream:/files/read/big.epub" to ItemStatus.Updated), results.toMap())
+        assertStillReadAndEdited("stream:/files/read/big.epub")
+    }
+
+    /** With their places, and without asking for each of them. */
+    @Test
+    fun manyMovedBooksAreTheSameBooks() {
+        for (i in 1..120) folder.write("files/$i.fb2", fb2("Book $i"))
+        import()
+        val ids = books().associate { it.title to it.id }
+        await { database.awaitSetCurrentBook("stream:/files/77.fb2") }
+        for (i in 1..120) {
+            folder.delete("files/$i.fb2")
+            folder.write("files/read/$i.fb2", fb2("Book $i"))
+        }
+        // One of them twice
+        folder.write("files/read/again.fb2", fb2("Book 5"))
+        import()
+        assertEquals(120, results.values.count { it == ItemStatus.Updated })
+        assertEquals(1, results.values.count { it == ItemStatus.SkippedCopy })
+        assertEquals(ids, books().associate { it.title to it.id })
+        assertEquals("stream:/files/read/77.fb2", await { database.awaitCurrentBook() })
     }
 }

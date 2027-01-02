@@ -157,7 +157,7 @@ suspend fun LibraryAccess.awaitLoadKnownFiles(): List<KnownFile>? =
 suspend fun LibraryAccess.awaitLoadRefusedFiles(): Map<String, Long> =
     ask { answer -> loadRefusedFiles(answer) }
 
-suspend fun LibraryAccess.awaitLoadFingerprints(): Set<String>? =
+suspend fun LibraryAccess.awaitLoadFingerprints(): Map<String, List<KnownFile>>? =
     ask { answer -> loadFingerprints(answer) }
 
 suspend fun LibraryAccess.awaitListFiles(files: List<FileInfo>): Int =
@@ -186,6 +186,9 @@ suspend fun LibraryAccess.awaitSaveBookInfo(bookInfo: BookInfo): Boolean =
 
 suspend fun LibraryAccess.awaitSaveNewBooks(books: List<Pair<BookInfo, ByteArray?>>): List<Boolean> =
     ask { answer -> saveNewBooks(books, answer) }
+
+suspend fun LibraryAccess.awaitCompleteBooks(books: List<CompletedBook>): Int =
+    ask { answer -> completeBooks(books, answer) }
 
 suspend fun LibraryAccess.awaitSaveBookCoverData(bookInfo: BookInfo, data: ByteArray?): Boolean =
     ask { answer -> saveBookCoverData(bookInfo, data, answer) }

@@ -25,6 +25,7 @@
 
 #include "crengine-ng-binding.h"
 #include "epubdetails.h"
+#include "smallcover.h"
 
 #include <crhyphman.h>
 #include <crlocaledata.h>
@@ -477,14 +478,14 @@ static jstring javaString(JNIEnv *env, const std::string &utf8) {
 /*
  * Class:     org.eu.nl.syu.yareader.engine_CREngineNGBinding
  * Method:    readDetails_native
- * Signature: (Ljava/lang/String;IZ[Ljava/lang/String;[J)[B
+ * Signature: (Ljava/lang/String;IZZ[Ljava/lang/String;[J)[B
  *
  * The only one that many threads may call at once, and the only one that does not use the engine: its strings are not made for
  * that.
  */
 JNIEXPORT jbyteArray JNICALL
 Java_org_eu_nl_syu_yareader_engine_CREngineNGBinding_readDetails_1native(
-    JNIEnv *env, jclass, jstring jpath, jint descriptor, jboolean withHash, jobjectArray texts, jlongArray numbers) {
+    JNIEnv *env, jclass, jstring jpath, jint descriptor, jboolean withHash, jboolean withCover, jobjectArray texts, jlongArray numbers) {
   int file = descriptor;
   if (jpath != nullptr) {
     // (Java writes a few characters in a way of its own here. Then the file isn't found, and the engine reads it)
@@ -496,10 +497,13 @@ Java_org_eu_nl_syu_yareader_engine_CREngineNGBinding_readDetails_1native(
   }
   if (file < 0)
     return nullptr;
+  jlong wanted[3] = {0, 0, 0};
+  env->GetLongArrayRegion(numbers, 2, 3, wanted);
+  const CoverLimit limit = {(size_t)wanted[0], (int)wanted[1], (int)wanted[2]};
   EpubDetails details;
   bool isRead = false;
   try {
-    isRead = readEpubDetails(file, withHash, details);
+    isRead = readEpubDetails(file, withHash, withCover, limit, details);
   } catch (const std::bad_alloc &) {
     // The engine may manage with less
   }
@@ -521,6 +525,33 @@ Java_org_eu_nl_syu_yareader_engine_CREngineNGBinding_readDetails_1native(
   if (cover != nullptr)
     env->SetByteArrayRegion(cover, 0, (jsize)details.cover.size(), (const jbyte *)details.cover.data());
   return cover;
+}
+
+/*
+ * Class:     org.eu.nl.syu.yareader.engine_CREngineNGBinding
+ * Method:    shrinkJpeg_native
+ * Signature: ([BII)[B
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_org_eu_nl_syu_yareader_engine_CREngineNGBinding_shrinkJpeg_1native(JNIEnv *env, jclass, jbyteArray data, jint side, jint quality) {
+  std::vector<uint8_t> small;
+  const jsize size = env->GetArrayLength(data);
+  jbyte *bytes = env->GetByteArrayElements(data, nullptr);
+  if (bytes == nullptr)
+    return nullptr;
+  bool isSmaller = false;
+  try {
+    isSmaller = shrinkJpeg((const uint8_t *)bytes, (size_t)size, side, quality, small);
+  } catch (const std::bad_alloc &) {
+    // Something else may manage with less
+  }
+  env->ReleaseByteArrayElements(data, bytes, JNI_ABORT);
+  if (!isSmaller)
+    return nullptr;
+  jbyteArray result = env->NewByteArray((jsize)small.size());
+  if (result != nullptr)
+    env->SetByteArrayRegion(result, 0, (jsize)small.size(), (const jbyte *)small.data());
+  return result;
 }
 
 // A hash that is being calculated lives in an array of Java, so that nobody has to release it

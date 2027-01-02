@@ -25,6 +25,7 @@ import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import org.eu.nl.syu.genrescollection.GenresCollection
+import org.eu.nl.syu.yareader.image.CoverSize
 import org.eu.nl.syu.yareader.library.entryToOpen
 import org.eu.nl.syu.yareader.library.setLoaded
 import org.eu.nl.syu.yareader.library.updateBookInfo
@@ -53,7 +54,7 @@ class EpubDetailsTest {
         if (!document.loadDocument(EngineInput.OnDisk(file, FINGERPRINT), file.name, address.entryToOpen, true)) return null
         val info = BookInfo(address.toText())
         document.updateBookInfo(info, address.file, file.name, GenresCollection.getInstance())
-        return Found(info, document.getBookCoverData())
+        return Found(info, document.getBookCoverData()?.let { data -> CoverSize.limit(data) { null } })
     }
 
     private fun fingerprintOf(file: File) = "sha256:" + MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }

@@ -131,6 +131,11 @@ class LibraryDatabase(private val queue: TaskQueue, open: () -> DBWrapper) {
         ask("saveNewBooks", books.map { false }, callback) { it.saveNewBooks(books) }
     }
 
+    /** See [DBWrapper.completeBooks]. */
+    fun completeBooks(books: List<CompletedBook>, callback: (Int) -> Unit) {
+        ask("completeBooks", 0, callback) { it.completeBooks(books) }
+    }
+
     /**
      * A cover as it is going to be stored. Saving one does this too, but then all others have to wait for it: here it is
      * done on the thread that calls.
@@ -186,7 +191,7 @@ class LibraryDatabase(private val queue: TaskQueue, open: () -> DBWrapper) {
         ask("loadRefusedFiles", emptyMap(), callback) { it.loadRefusedFiles() }
     }
 
-    fun loadFingerprints(callback: (Set<String>?) -> Unit) {
+    fun loadFingerprints(callback: (Map<String, List<KnownFile>>?) -> Unit) {
         ask("loadFingerprints", null, callback) { it.loadFingerprints() }
     }
 

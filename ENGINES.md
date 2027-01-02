@@ -166,7 +166,8 @@ The others are only logged or do nothing.
 
 Two functions of `ReaderEngineProvider` make imports fast. Both are optional, and both are called on many threads at once:
 
-- `readDetails()` gives the details, the cover and, if it is missing, the fingerprint of a book without opening it. They must be exactly the same as those of an open document. For everything unusual it returns null, and the book is opened as always. The default engine does it for simple EPUBs (`epubdetails.cpp`). Test: `EpubDetailsTest`; with `-Druina.compare=<folder>` it compares both ways for books of your own.
+- `readDetails()` gives the details, the cover and, if it is missing, the fingerprint of a book without opening it. They must be exactly the same as those of an open document, only a cover above `CoverSize.MAX_UNCHANGED_SIZE` may be made smaller already. With `isBrief` it leaves out cover and fingerprint and reads only a small part of the file: that is how an import reads big books. For everything unusual it returns null, and the book is opened as always. The default engine does it for simple EPUBs (`epubdetails.cpp`). Test: `EpubDetailsTest`; with `-Druina.compare=<folder>` it compares both ways for books of your own.
+- `shrinkCover()` is optional: it makes a cover smaller without needing memory for the whole picture. Where it returns null, the system does it. The default engine does it for JPEGs (`smallcover.cpp`). Test: `SmallCoverTest`.
 - `createSha256()` gives a faster SHA-256 than that of Java, if the engine has one.
 
 ### Files

@@ -19,6 +19,7 @@
 package org.eu.nl.syu.yareader.image
 
 import org.eu.nl.syu.yareader.core.SRLog
+import org.eu.nl.syu.yareader.engine.ReaderEngines
 
 /**
  * How big the cover of a book may be in the database.
@@ -38,6 +39,9 @@ object CoverSize {
     /** Enough for a full screen preview, pixels. */
     const val MAX_DIMENSION = 2000
 
+    /** A cover that is made smaller keeps at least this many. */
+    const val MIN_DIMENSION = MAX_DIMENSION * 3 / 4
+
     /** Of 100. */
     const val JPEG_QUALITY = 88
 
@@ -46,7 +50,7 @@ object CoverSize {
         if (data.size <= MAX_UNCHANGED_SIZE)
             return data
         return try {
-            shrink(data)?.takeIf { it.size < data.size } ?: data
+            (ReaderEngines.shrinkCover(data, MIN_DIMENSION, JPEG_QUALITY) ?: shrink(data))?.takeIf { it.size < data.size } ?: data
         } catch (e: Exception) {
             log.error("cannot shrink a cover of ${data.size} bytes", e)
             data
@@ -61,7 +65,7 @@ object CoverSize {
      */
     fun sampleSize(longestSide: Int): Int {
         var size = 1
-        while (longestSide / (size * 2) >= MAX_DIMENSION * 3 / 4)
+        while (longestSide / (size * 2) >= MIN_DIMENSION)
             size *= 2
         return size
     }

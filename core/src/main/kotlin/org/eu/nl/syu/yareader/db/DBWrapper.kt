@@ -150,6 +150,28 @@ class DBWrapper(private val db: SqlDatabase, internal val platform: LibraryPlatf
         return books.map { (book, cover) -> saveBookInfo(book).also { if (it && cover != null) saveBookCoverData(book, cover) } }
     }
 
+    /** What is there already stays. @return how many books didn't have it */
+    fun completeBooks(books: List<CompletedBook>): Int = db.withoutWaiting {
+        db.transaction {
+            val count = books.count { book ->
+                val isNew = with(DBContract.BookTable) {
+                    db.update(
+                        TABLE_NAME, mapOf(COLUMN_NAME_FINGERPRINT to book.fingerprint),
+                        "${DBContract.ID}=? AND $COLUMN_NAME_FILEPATH=? AND IFNULL($COLUMN_NAME_FINGERPRINT, '')=''", listOf(book.bookId, book.path)
+                    ) > 0
+                }
+                if (isNew && book.cover != null && !hasCover(book.bookId)) writeCover(book.bookId, book.cover)
+                isNew
+            }
+            commit()
+            count
+        }
+    }
+
+    private fun hasCover(bookId: Long): Boolean = with(DBContract.BookCoverTable) {
+        db.query("SELECT 1 FROM $TABLE_NAME WHERE $COLUMN_NAME_BOOK=?", listOf(bookId)).use { it.next() }
+    }
+
     /**
      * Almost all books of an import are of this kind: the library has nothing of the file, or only its name. Then there is nothing
      * to compare, to keep or to remove, and a book takes a few statements instead of two dozens.
@@ -159,12 +181,13 @@ class DBWrapper(private val db: SqlDatabase, internal val platform: LibraryPlatf
     private fun saveUnknownBook(book: BookInfo): Boolean = with(DBContract.BookTable) {
         val path = book.fileInfo.pathNameWA
         val fingerprint = book.fileInfo.fingerprint
-        if (book.id != null || path.isNullOrEmpty() || fingerprint.isNullOrEmpty() || book.allBookmarks.isNotEmpty()) return false
+        if (book.id != null || path.isNullOrEmpty() || book.allBookmarks.isNotEmpty()) return false
         val before = BookInfo()
+        val sameFile = equal(COLUMN_NAME_FILEPATH, path)
+        val same = if (fingerprint.isNullOrEmpty()) sameFile else equal(COLUMN_NAME_FINGERPRINT, fingerprint).run { SqlCondition("$sql OR ${sameFile.sql}", args + sameFile.args) }
         db.query(
             "SELECT ${DBContract.ID}, CASE WHEN $IS_ONLY_LISTED THEN 1 ELSE 0 END, $COLUMN_NAME_MODIFICATION_TIME, $COLUMN_NAME_FILENAME, " +
-                    "$COLUMN_NAME_DIRECTORY FROM $TABLE_NAME " +
-                    "WHERE $COLUMN_NAME_FINGERPRINT=? OR $COLUMN_NAME_FILEPATH=?", listOf(fingerprint, path)
+                    "$COLUMN_NAME_DIRECTORY FROM $TABLE_NAME WHERE ${same.sql}", same.args
         ).use { rs ->
             if (rs.next()) {
                 if (rs.int(1) == 0) return false
@@ -605,11 +628,25 @@ class DBWrapper(private val db: SqlDatabase, internal val platform: LibraryPlatf
     }
 
     /** What the library has, for a search of its folder. */
-    fun loadKnownFiles(): List<KnownFile> = with(DBContract.BookTable) {
+    fun loadKnownFiles(): List<KnownFile> = buildList { forEachKnownFile { file, _ -> add(file) } }
+
+    /** All fingerprints that the library has, each with the files of its books. */
+    fun loadFingerprints(): Map<String, List<KnownFile>> {
+        val files = HashMap<String, List<KnownFile>>()
+        forEachKnownFile { file, fingerprint -> if (!fingerprint.isNullOrEmpty()) files[fingerprint] = files[fingerprint].orEmpty() + file }
+        return files
+    }
+
+    private inline fun forEachKnownFile(use: (KnownFile, fingerprint: String?) -> Unit) = with(DBContract.BookTable) {
         db.query(
-            "SELECT $COLUMN_NAME_FILEPATH, $COLUMN_NAME_FILESIZE, CASE WHEN $IS_ONLY_LISTED THEN 1 ELSE 0 END, $COLUMN_NAME_FILE_MISSING, ${DBContract.ID} FROM $TABLE_NAME"
+            "SELECT ${DBContract.ID}, $COLUMN_NAME_FILEPATH, $COLUMN_NAME_FILESIZE, CASE WHEN $IS_ONLY_LISTED THEN 1 ELSE 0 END, " +
+                    "$COLUMN_NAME_FILE_MISSING, $COLUMN_NAME_FINGERPRINT FROM $TABLE_NAME"
         ).use { rs ->
-            buildList { while (rs.next()) rs.text(0)?.let { add(KnownFile(rs.long(4), it, rs.long(1), rs.int(2) != 0, rs.int(3) != 0)) } }
+            while (rs.next()) {
+                val path = rs.text(1) ?: continue
+                val fingerprint = rs.text(5)
+                use(KnownFile(rs.long(0), path, rs.long(2), rs.int(3) != 0, rs.int(4) != 0, !fingerprint.isNullOrEmpty()), fingerprint)
+            }
         }
     }
 
@@ -620,12 +657,6 @@ class DBWrapper(private val db: SqlDatabase, internal val platform: LibraryPlatf
         }
     }
 
-    /** The fingerprints of all books. */
-    fun loadFingerprints(): Set<String> = with(DBContract.BookTable) {
-        db.query("SELECT $COLUMN_NAME_FINGERPRINT FROM $TABLE_NAME WHERE IFNULL($COLUMN_NAME_FINGERPRINT, '')!=''").use { rs ->
-            buildSet { while (rs.next()) rs.text(0)?.let(::add) }
-        }
-    }
 
     /**
      * Shows new files as books before they are read, see [BookInfo.isOnlyListed]. Paths that the library has are left alone.
@@ -692,39 +723,42 @@ class DBWrapper(private val db: SqlDatabase, internal val platform: LibraryPlatf
      *
      * @return whether it is another folder than before
      */
-    fun useLibraryFolder(folder: String): Boolean = db.transaction {
-        val book = DBContract.BookTable.TABLE_NAME
-        val path = DBContract.BookTable.COLUMN_NAME_FILEPATH
-        val missing = DBContract.BookTable.COLUMN_NAME_FILE_MISSING
-        val last = loadLibraryFolder()
-        with(DBContract.LeftBookTable) {
-            // Some have got a file in the meantime
-            db.delete(TABLE_NAME, "$COLUMN_NAME_BOOK IN (SELECT ${DBContract.ID} FROM $book WHERE IFNULL($missing, 0)=0)")
-            if (last != folder) writeLibraryFolder(folder)
-            if (last != null && last != folder) {
-                db.delete(book, "$IS_ONLY_LISTED AND $IS_IN_LIBRARY_FOLDER")
-                db.execute("INSERT OR IGNORE INTO $TABLE_NAME ($COLUMN_NAME_BOOK) SELECT ${DBContract.ID} FROM $book WHERE IFNULL($missing, 0)!=0")
-                db.execute(
-                    "INSERT OR REPLACE INTO $TABLE_NAME ($COLUMN_NAME_BOOK, $COLUMN_NAME_FOLDER)" +
-                            " SELECT ${DBContract.ID}, ? FROM $book WHERE IFNULL($missing, 0)=0 AND $IS_IN_LIBRARY_FOLDER",
-                    listOf(last)
-                )
-                val prefix = "'${BookAddress.LEFT}' || ${DBContract.ID} || ':'"
-                db.execute("UPDATE $book SET $path=$prefix || $path, $missing=1 WHERE $IS_IN_LIBRARY_FOLDER")
-                db.execute(
-                    "UPDATE OR IGNORE $book SET $path=substr($path, length($prefix) + 1), $missing=0" +
-                            " WHERE ${DBContract.ID} IN (SELECT $COLUMN_NAME_BOOK FROM $TABLE_NAME WHERE $COLUMN_NAME_FOLDER=?)" +
-                            " AND substr($path, 1, length($prefix))=$prefix",
-                    listOf(folder)
-                )
+    // Each search of the folder begins with this, so it comes again if the power fails now
+    fun useLibraryFolder(folder: String): Boolean = db.withoutWaiting {
+        db.transaction {
+            val book = DBContract.BookTable.TABLE_NAME
+            val path = DBContract.BookTable.COLUMN_NAME_FILEPATH
+            val missing = DBContract.BookTable.COLUMN_NAME_FILE_MISSING
+            val last = loadLibraryFolder()
+            with(DBContract.LeftBookTable) {
+                // Some have got a file in the meantime
                 db.delete(TABLE_NAME, "$COLUMN_NAME_BOOK IN (SELECT ${DBContract.ID} FROM $book WHERE IFNULL($missing, 0)=0)")
-                // The same path is another book now
-                db.execute("DELETE FROM ${DBContract.CurrentBookTable.TABLE_NAME} WHERE ${inLibraryFolder(DBContract.CurrentBookTable.COLUMN_NAME_FILEPATH)}")
-                clearOverviewCache()
+                if (last != folder) writeLibraryFolder(folder)
+                if (last != null && last != folder) {
+                    db.delete(book, "$IS_ONLY_LISTED AND $IS_IN_LIBRARY_FOLDER")
+                    db.execute("INSERT OR IGNORE INTO $TABLE_NAME ($COLUMN_NAME_BOOK) SELECT ${DBContract.ID} FROM $book WHERE IFNULL($missing, 0)!=0")
+                    db.execute(
+                        "INSERT OR REPLACE INTO $TABLE_NAME ($COLUMN_NAME_BOOK, $COLUMN_NAME_FOLDER)" +
+                                " SELECT ${DBContract.ID}, ? FROM $book WHERE IFNULL($missing, 0)=0 AND $IS_IN_LIBRARY_FOLDER",
+                        listOf(last)
+                    )
+                    val prefix = "'${BookAddress.LEFT}' || ${DBContract.ID} || ':'"
+                    db.execute("UPDATE $book SET $path=$prefix || $path, $missing=1 WHERE $IS_IN_LIBRARY_FOLDER")
+                    db.execute(
+                        "UPDATE OR IGNORE $book SET $path=substr($path, length($prefix) + 1), $missing=0" +
+                                " WHERE ${DBContract.ID} IN (SELECT $COLUMN_NAME_BOOK FROM $TABLE_NAME WHERE $COLUMN_NAME_FOLDER=?)" +
+                                " AND substr($path, 1, length($prefix))=$prefix",
+                        listOf(folder)
+                    )
+                    db.delete(TABLE_NAME, "$COLUMN_NAME_BOOK IN (SELECT ${DBContract.ID} FROM $book WHERE IFNULL($missing, 0)=0)")
+                    // The same path is another book now
+                    db.execute("DELETE FROM ${DBContract.CurrentBookTable.TABLE_NAME} WHERE ${inLibraryFolder(DBContract.CurrentBookTable.COLUMN_NAME_FILEPATH)}")
+                    clearOverviewCache()
+                }
             }
+            commit()
+            last != null && last != folder
         }
-        commit()
-        last != null && last != folder
     }
 
     private fun loadBookById(bookInfo: BookInfo, bookId: Long): Boolean {
@@ -796,17 +830,19 @@ class DBWrapper(private val db: SqlDatabase, internal val platform: LibraryPlatf
     fun recordMissingBooks(changes: List<MissingChange>): Int {
         if (changes.isEmpty()) return 0
         return try {
-            db.transaction {
-                val changed = changes.sumOf { change ->
-                    db.update(
-                        DBContract.BookTable.TABLE_NAME,
-                        mapOf(DBContract.BookTable.COLUMN_NAME_FILE_MISSING to change.isMissing),
-                        "${DBContract.ID}=? AND ${DBContract.BookTable.COLUMN_NAME_FILEPATH}=?",
-                        listOf(change.bookId, change.address)
-                    )
+            db.withoutWaiting {
+                db.transaction {
+                    val changed = changes.sumOf { change ->
+                        db.update(
+                            DBContract.BookTable.TABLE_NAME,
+                            mapOf(DBContract.BookTable.COLUMN_NAME_FILE_MISSING to change.isMissing),
+                            "${DBContract.ID}=? AND ${DBContract.BookTable.COLUMN_NAME_FILEPATH}=?",
+                            listOf(change.bookId, change.address)
+                        )
+                    }
+                    commit()
+                    changed
                 }
-                commit()
-                changed
             }
         } catch (e: Exception) {
             log.error("recordMissingBooks() failed", e)
@@ -2241,6 +2277,8 @@ class DBWrapper(private val db: SqlDatabase, internal val platform: LibraryPlatf
                 if (null == bookInfo.id && null != oldValue.id)
                     bookInfo.id = oldValue.id
                 if (!isStoredBookUnknownToCaller) keepLeftAddress(bookInfo, oldValue)
+                // Somebody has loaded the book before it was completed
+                if (fileInfo.fingerprint.isNullOrEmpty() && fileInfo.pathNameWA == oldValue.fileInfo.pathNameWA) fileInfo.fingerprint = oldValue.fileInfo.fingerprint
                 // Nobody knew yet that this file is the book that was found
                 if (fileInfo.pathNameWA != oldValue.fileInfo.pathNameWA) db.delete(
                     DBContract.BookTable.TABLE_NAME, "${DBContract.BookTable.COLUMN_NAME_FILEPATH}=? AND ${DBContract.ID}!=? AND $IS_ONLY_LISTED",
